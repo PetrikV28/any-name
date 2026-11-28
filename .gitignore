@@ -1,0 +1,20 @@
+# Run outputs (keep the folders, ignore contents)
+results/*
+!results/.gitkeep
+reports/*
+!reports/.gitkeep
+
+# Node / Newman
+node_modules/
+npm-debug.log*
+
+# Local Postman environments and secrets
+*.postman_environment.json
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
