@@ -39,10 +39,21 @@ For an HTML report:
 ```bash
 npx -p newman -p newman-reporter-htmlextra newman run collections/petstore-collection.json \
   --reporters cli,htmlextra \
-  --reporter-htmlextra-export reports/report.html
+  --reporter-htmlextra-export reports/index.html
 ```
 
 To use another server: `--env-var baseUrl=https://your-host/api/v3`.
+
+## CI (GitHub Actions)
+
+Workflow `.github/workflows/newman.yml` — **Any Name API regression (Newman)**:
+
+- Runs on push to `main` when `collections/**` or the workflow changes, and manually via **Actions → Run workflow**.
+- Node 20, `newman@6`, reporters `cli`, `json` and `htmlextra`.
+- Artifacts on every run: `newman-report` (JSON) and `newman-html-report` (HTML).
+- On `main` the `deploy-report` job publishes the HTML report to GitHub Pages, also when assertions fail, so the latest report is always online.
+
+GitHub Pages must be enabled with source **GitHub Actions** (Settings → Pages). For a private repository this needs a paid GitHub plan; on the free plan the repository has to be public.
 
 ## Layout
 
