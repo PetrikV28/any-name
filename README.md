@@ -46,12 +46,57 @@ To use another server: `--env-var baseUrl=https://your-host/api/v3`.
 
 ## CI (GitHub Actions)
 
-Workflow `.github/workflows/newman.yml` — **Any Name API regression (Newman)**:
+Workflow `.github/workflows/newman.yml` — **Any Name API regression (Newman)**, jobs `jira-gate` → `newman` → `publish-report`.
 
-- Runs on push to `main` when `collections/**` or the workflow changes, and manually via **Actions → Run workflow**.
+### When it runs
+
+| Trigger | Jira check | Regression |
+|---|---|---|
+| Push to `main` touching `collections/**` or the workflow | no | always |
+| Manual **Actions → Run workflow**, `jira_gate` off (default) | no | always |
+| Manual **Run workflow** with `jira_gate` on | yes | only if Jira has matching tickets |
+| Schedule: every Monday 07:00 UTC (`0 7 * * 1`) | yes | only if Jira has matching tickets |
+
+Note: GitHub runs schedules from the default branch only, may start them a few minutes late, and disables them in a repository with no activity for 60 days.
+
+### Jira gate
+
+The `jira-gate` job decides whether the weekly run is needed:
+
+1. Fails with an explicit error if the `JIRA_EMAIL` or `JIRA_API_TOKEN` secret is missing, so a scheduled run never gets skipped silently.
+2. Checks the login with `GET /rest/api/3/myself` and fails unless it gets HTTP 200 with a real `accountId`. Without this, bad credentials could look like success: Jira can answer anonymously with 200 and 0 tickets.
+3. Searches with `GET /rest/api/3/search/jql` and writes the found tickets, with links, to the run summary.
+4. No tickets: the gate passes and `newman` is skipped. Tickets found: `newman` runs.
+
+Default JQL (label and status spelling checked in Jira on KAN-4):
+
+```
+project = KAN AND labels = "api-regression" AND status = "Ready for QA" ORDER BY key ASC
+```
+
+Optional repository **variables** (Settings → Secrets and variables → Actions → Variables): `JIRA_JQL` to override the query, `JIRA_BASE_URL` (default `https://mediamars.atlassian.net`).
+
+Required repository **secrets**:
+
+| Secret | Value |
+|---|---|
+| `JIRA_EMAIL` | email of the Atlassian account that created the API token |
+| `JIRA_API_TOKEN` | API token from <https://id.atlassian.com/manage-profile/security/api-tokens> |
+
+```bash
+gh secret set JIRA_EMAIL --repo PetrikV28/any-name
+gh secret set JIRA_API_TOKEN --repo PetrikV28/any-name
+```
+
+(`gh` asks for the value interactively, so it does not end up in shell history.)
+
+To test the gate without waiting for Monday: **Actions → Any Name API regression (Newman) → Run workflow**, tick `jira_gate`.
+
+### Regression and report
+
 - Node 20, `newman@6`, reporters `cli`, `json` and `htmlextra`.
-- Artifacts on every run: `newman-report` (JSON) and `newman-html-report` (HTML).
-- On `main` the `deploy-report` job publishes the HTML report to GitHub Pages, also when assertions fail, so the latest report is always online.
+- Artifacts whenever newman ran: `newman-report` (JSON) and `newman-html-report` (HTML).
+- On `main` the `publish-report` job publishes the HTML report to GitHub Pages, also when assertions fail, but only if newman really ran. When the gate skips or stops the regression, the previous report stays online.
 
 GitHub Pages must be enabled with source **GitHub Actions** (Settings → Pages). For a private repository this needs a paid GitHub plan; on the free plan the repository has to be public.
 
