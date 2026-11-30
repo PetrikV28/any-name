@@ -6,15 +6,135 @@ on:
     paths:
       - "collections/**"
       - ".github/workflows/newman.yml"
+  schedule:
+    # Every Monday at 07:00 UTC; regression runs only if Jira has tickets ready for it
+    - cron: "0 7 * * 1"
   workflow_dispatch:
+    inputs:
+      jira_gate:
+        description: "Check Jira first (same logic as the weekly scheduled run)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+env:
+  JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL || 'https://mediamars.atlassian.net' }}
+  # Spelling checked in Jira (KAN-4): label "api-regression", status "Ready for QA"
+  JIRA_JQL: ${{ vars.JIRA_JQL || 'project = KAN AND labels = "api-regression" AND status = "Ready for QA" ORDER BY key ASC' }}
+
 jobs:
+  jira-gate:
+    # Only the weekly schedule and a manual run with jira_gate=true ask Jira.
+    # Push and a plain manual run skip this job and go straight to newman.
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.jira_gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      has_tickets: ${{ steps.search.outputs.has_tickets }}
+    steps:
+      - name: Check Jira secrets
+        env:
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+        run: |
+          missing=""
+          [ -n "$JIRA_EMAIL" ] || missing="$missing JIRA_EMAIL"
+          [ -n "$JIRA_API_TOKEN" ] || missing="$missing JIRA_API_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "::error title=Jira secrets missing::Repository secret(s) not set:$missing. The Jira gate cannot run, so the regression is not started."
+            {
+              echo "## Jira gate: failed"
+              echo
+              echo "Repository secret(s) not set:**$missing**. Add them in Settings → Secrets and variables → Actions."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Verify Jira login (/rest/api/3/myself)
+        env:
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+        run: |
+          set -uo pipefail
+          status=$(curl -sS -o myself.json -w '%{http_code}' \
+            -u "$JIRA_EMAIL:$JIRA_API_TOKEN" \
+            -H 'Accept: application/json' \
+            "$JIRA_BASE_URL/rest/api/3/myself") || status="000"
+          account_id=$(jq -r '.accountId // empty' myself.json 2>/dev/null || true)
+          account_type=$(jq -r '.accountType // empty' myself.json 2>/dev/null || true)
+          if [ "$status" != "200" ] || [ -z "$account_id" ] || [ "$account_type" = "anonymous" ]; then
+            echo "::error title=Jira login failed::$JIRA_BASE_URL/rest/api/3/myself returned HTTP $status without a real user (accountId='$account_id', accountType='$account_type'). Check JIRA_EMAIL and JIRA_API_TOKEN. Without a real login Jira can answer anonymously and a search would return 0 tickets."
+            {
+              echo "## Jira gate: failed"
+              echo
+              echo "Login check \`/rest/api/3/myself\` returned HTTP $status without a real user. Check \`JIRA_EMAIL\` and \`JIRA_API_TOKEN\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          name=$(jq -r '.displayName // "unknown"' myself.json)
+          echo "Logged in to Jira as $name ($account_id)"
+          echo "JIRA_USER_NAME=$name" >> "$GITHUB_ENV"
+
+      - name: Search tickets (/rest/api/3/search/jql)
+        id: search
+        env:
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+        run: |
+          set -uo pipefail
+          status=$(curl -sS -G -o search.json -w '%{http_code}' \
+            -u "$JIRA_EMAIL:$JIRA_API_TOKEN" \
+            -H 'Accept: application/json' \
+            --data-urlencode "jql=$JIRA_JQL" \
+            --data-urlencode "fields=summary,status" \
+            --data-urlencode "maxResults=100" \
+            "$JIRA_BASE_URL/rest/api/3/search/jql") || status="000"
+          if [ "$status" != "200" ]; then
+            echo "::error title=Jira search failed::/rest/api/3/search/jql returned HTTP $status: $(head -c 500 search.json 2>/dev/null)"
+            exit 1
+          fi
+          set -e
+          count=$(jq '.issues | length' search.json)
+          {
+            echo "## Jira gate"
+            echo
+            echo "Logged in as **$JIRA_USER_NAME**."
+            echo
+            echo "JQL: \`$JIRA_JQL\`"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$count" -gt 0 ]; then
+            echo "has_tickets=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "Found **$count** ticket(s), regression will run:"
+              echo
+              echo "| Ticket | Summary | Status |"
+              echo "|---|---|---|"
+              jq -r --arg base "$JIRA_BASE_URL" '.issues[]
+                | "| [\(.key)](\($base)/browse/\(.key)) | \(.fields.summary | gsub("[|]"; "\\|")) | \(.fields.status.name) |"' search.json
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Found $count ticket(s):"
+            jq -r --arg base "$JIRA_BASE_URL" '.issues[] | "  \(.key)  \($base)/browse/\(.key)  \(.fields.summary)"' search.json
+          else
+            echo "has_tickets=false" >> "$GITHUB_OUTPUT"
+            echo "No tickets found, the regression is skipped this time." >> "$GITHUB_STEP_SUMMARY"
+            echo "No tickets match the JQL; newman will be skipped."
+          fi
+
   newman:
+    needs: jira-gate
+    # Runs when the gate was not needed (push, plain manual run) or found tickets.
+    # A failed gate (missing secrets, bad login, search error) stops the run.
+    if: >-
+      !cancelled() &&
+      (needs.jira-gate.result == 'skipped' ||
+       (needs.jira-gate.result == 'success' && needs.jira-gate.outputs.has_tickets == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      ran: ${{ steps.ran.outputs.ran }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -28,6 +148,7 @@ jobs:
         run: npm install -g newman@6 newman-reporter-htmlextra
 
       - name: Run collection
+        id: run
         run: |
           mkdir -p results reports
           newman run collections/petstore-collection.json \
@@ -36,8 +157,14 @@ jobs:
             --reporter-htmlextra-export reports/index.html \
             --reporter-htmlextra-title "Any Name API regression"
 
+      # ran=true only if newman itself executed (passed or had failing assertions)
+      - name: Mark newman as run
+        id: ran
+        if: always() && (steps.run.outcome == 'success' || steps.run.outcome == 'failure')
+        run: echo "ran=true" >> "$GITHUB_OUTPUT"
+
       - name: Upload JSON report
-        if: always()
+        if: always() && steps.ran.outputs.ran == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: newman-report
@@ -45,24 +172,27 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload HTML report
-        if: always()
+        if: always() && steps.ran.outputs.ran == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: newman-html-report
           path: reports/index.html
           if-no-files-found: warn
 
-      # Pages artifact for the deploy job; built even when assertions fail
+      # Pages artifact for the publish job; built even when assertions fail
       - name: Upload Pages artifact
-        if: always() && github.ref == 'refs/heads/main'
+        if: always() && steps.ran.outputs.ran == 'true' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v3
         with:
           path: reports
 
-  deploy-report:
-    # Publish the HTML report on main, also when the newman job failed
+  publish-report:
+    # Publish the HTML report on main only when newman really ran (also with failing assertions)
     needs: newman
-    if: always() && github.ref == 'refs/heads/main' && needs.newman.result != 'cancelled'
+    if: >-
+      !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      needs.newman.outputs.ran == 'true'
     runs-on: ubuntu-latest
     permissions:
       pages: write
